@@ -92,11 +92,12 @@ omp -e ~/.local/share/omp-free-bridge/extension.mjs --model opencode-zen-free/bi
 Прямий маршрут завжди перший. Якщо `zen-proxies.json` уже налаштований,
 той самий `serve` використовує його після вичерпання квоти direct або мережевого збою.
 
-## Gemini 4 Neon (опційно)
+## Gemini App: 4 Neon, 4 Hydrogen, Flash-Lite (опційно)
 
-`gemini-app/gemini-neon` використовує окремий локальний `gemini-app2api` і квоту
-Gemini App підключеного Google-акаунта. Підключення, перевірка акаунта й тест
-інструментів описані в [гайді Gemini Neon](docs/gemini-neon.md).
+Провайдер `gemini-app` (`gemini-neon`, `gemini-hydrogen`, `gemini-flash-lite`)
+використовує окремий локальний `gemini-app2api` 1.13.1 і квоту Gemini App
+підключеного акаунта Google AI Pro. Підключення, перевірка акаунта, обмеження й
+тест інструментів описані в [гайді Gemini App](docs/gemini-neon.md).
 
 ## Запуск із пулом WARP
 
