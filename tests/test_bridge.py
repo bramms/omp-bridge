@@ -627,6 +627,9 @@ def connect_proxy(reject=False):
         def handle(self):
             self.connection.settimeout(3)
             self.server.connects.append((self.rfile.readline(), dict(http.client.parse_headers(self.rfile))))
+            if reject == 'hang':
+                self.server.release.wait(5)  # Accepts the CONNECT and never answers it.
+                return
             if reject:
                 self.wfile.write(reject if isinstance(reject, bytes) else
                                  b'HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n')
@@ -1786,6 +1789,23 @@ class HTTPTests(unittest.TestCase):
             self.assertEqual(stats['routes'][route]['inference']['transport_errors'], 0)
             latest = {row['route']: row for row in stats['latest']}
             self.assertEqual((latest[route]['http'], latest[route]['outcome']), (500, 'http_error'))
+
+    def test_hung_proxy_fails_over_after_the_connect_deadline(self):
+        with connect_proxy(reject='hang') as (hung, trusted), connect_proxy() as (healthy, _), \
+                patch.object(b.ssl, 'create_default_context', return_value=trusted), \
+                patch.object(b, 'ZEN_CONNECT_DEADLINE', 0.3):
+            hung.release.clear()
+            self.set_proxies(hung.server_address, healthy.server_address)
+            started = time.time()
+            status, raw, headers = self.request(with_headers=True)
+            self.assertLess(time.time() - started, 2.5)
+            self.assertEqual(status, 200)
+            self.assertIn(b'BRIDGE_OK', raw)
+            self.assertEqual(headers['X-OMP-Zen-Proxy'], '2')
+            self.assertEqual((len(hung.connects), len(healthy.posts)), (1, 1))
+            self.assertGreater(self.server.proxy_until[0] - time.time(), 29)
+            stats = self.server.stats.snapshot()['routes']
+            self.assertEqual(stats[self.server.route_key(0)]['inference']['transport_errors'], 1)
 
     def test_bun_transport_tinyproxy_500_fails_over_and_pauses_each_warp(self):
         try:

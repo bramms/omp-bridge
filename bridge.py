@@ -42,6 +42,8 @@ from zen_transport import BunTransport, ZenProxyError
 VERSION = "1.10.0"
 OPENCODE_VERSION = "2.3.0"
 MAX_ZEN_PROXIES = 10
+# Healthy WARP tinyproxies answer CONNECT in 25-49 ms; matches zen_transport.mjs.
+ZEN_CONNECT_DEADLINE = 10
 ZEN_OVERLOAD_MAX_WAIT = 5
 CATALOG_STARTUP_RETRY = 15
 STATE = Path(os.environ.get("OMP_FREE_HOME", "~/.config/omp-free-bridge")).expanduser()
@@ -220,18 +222,24 @@ class TunnelConnection(http.client.HTTPSConnection):
         super().__init__(*args, **kwargs)
         create = self._create_connection
 
-        def to_proxy(*a, **k):
+        def to_proxy(address, timeout=None, *a, **k):
             try:
-                return create(*a, **k)
+                limit = min(timeout, ZEN_CONNECT_DEADLINE) if isinstance(timeout, (int, float)) else ZEN_CONNECT_DEADLINE
+                return create(address, limit, *a, **k)
             except OSError as exc:
                 raise ZenProxyError(f"proxy unreachable ({type(exc).__name__})") from exc
         self._create_connection = to_proxy
 
     def _tunnel(self):
+        # A hung proxy fails over after the CONNECT deadline, not the 120 s request timeout.
+        self.sock.settimeout(ZEN_CONNECT_DEADLINE)
         try:
             super()._tunnel()
+        except TimeoutError as exc:
+            raise ZenProxyError("proxy hang (no CONNECT reply)") from exc
         except OSError as exc:
             raise ZenProxyError(f"proxy refused the tunnel ({exc})") from exc
+        self.sock.settimeout(self.timeout)
 
 
 def upstream_connection(proxy: tuple[str, int] | None = None):
