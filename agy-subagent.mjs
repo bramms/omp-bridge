@@ -1,5 +1,6 @@
 // Native task delegation. No model provider, OMP transcript, OAuth handling or API proxy.
 import { spawn, execFile } from 'node:child_process';
+import { cliEnv, inspectAccount, profileMounts, profiles, selectAccount, summary } from './agy-profiles.mjs';
 import { promisify } from 'node:util';
 import { homedir, tmpdir } from 'node:os';
 import { join, sep } from 'node:path';
@@ -17,24 +18,24 @@ const roles = {
     360,
   ],
   worker: [
-    'Implement the task in this separate checkout with the native file reader and edit_file tools. Only use shell commands for tests explicitly requested in the task. Report changes and tests still needed. Do not commit, push or publish.',
+    'Implement the task in the assigned checkout with the native file reader and edit_file tools. Only use shell commands for tests explicitly requested in the task. Report changes and tests still needed. Do not commit, push or publish.',
     900,
   ],
 };
-const defaultModel = 'antigravity-cli/gemini-4-hydrogen:medium';
+const defaultModel = 'antigravity-cli/gemini-helium:medium';
 
 export function modelId(selector) {
   const m =
-    /^antigravity-cli\/(gemini-4-(?:hydrogen|neon|carbon)|claude-(?:opus|sonnet)-5-5|gpt-oss-120b-medium)(?::(low|medium|high|xhigh))?$/.exec(
+    /^antigravity-cli\/(gemini-4-(?:hydrogen|neon|carbon)|gemini-helium|claude-(?:opus|sonnet)-5-5|gpt-oss-120b-medium)(?::(low|medium|high|xhigh))?$/.exec(
       selector,
     );
   if (
     !m ||
-    (m[2] === 'xhigh' && !/^gemini-4-(hydrogen|neon)$/.test(m[1])) ||
+    (m[2] === 'xhigh' && !/^gemini-(?:4-hydrogen|4-neon|helium)$/.test(m[1])) ||
     (m[1].startsWith('gpt-') && m[2])
   ) {
     throw new Error(
-      'Несумісний CUT. У Mana Tape оберіть antigravity-cli / Gemini 4 Hydrogen · medium або іншу модель з agy models.',
+      'Несумісний CUT. У Mana Tape оберіть antigravity-cli / Gemini Helium · medium або іншу модель з agy models.',
     );
   }
   return m[1].startsWith('gpt-') ? m[1] : m[1] + '-' + (m[2] || 'medium');
@@ -81,7 +82,7 @@ async function git(cwd, ...args) {
   return stdout.replace(/\n$/, '');
 }
 
-async function workspace(cwd, write) {
+async function workspace(cwd, write, direct = false) {
   const dir = await realpath(cwd);
   let root;
   try {
@@ -100,6 +101,10 @@ async function workspace(cwd, write) {
     common = await realpath(await git(dir, 'rev-parse', '--path-format=absolute', '--git-common-dir'));
   }
   if (!write) return { root, cwd: dir, common };
+  if (direct) {
+    const base = await git(root, 'rev-parse', '--verify', 'HEAD');
+    return { root, cwd: dir, common, base, direct: true };
+  }
   const parent = join(homedir(), '.local', 'state', 'omp-agy', 'worktrees');
   await mkdir(parent, { recursive: true, mode: 0o700 });
   const tree = await mkdtemp(join(parent, 'worker-'));
@@ -115,55 +120,24 @@ async function workspace(cwd, write) {
 
 export function sandboxArgs(space, binary, home = homedir()) {
   const { root, cwd, common, base } = space;
-  const state = join(home, '.gemini', 'antigravity-cli');
-  const args = [
-    '--die-with-parent',
-    '--unshare-pid',
-    '--unshare-ipc',
-    '--new-session',
-    '--ro-bind',
-    '/usr',
-    '/usr',
-    '--ro-bind',
-    '/etc',
-    '/etc',
-    '--symlink',
-    'usr/bin',
-    '/bin',
-    '--symlink',
-    'usr/sbin',
-    '/sbin',
-    '--symlink',
-    'usr/lib',
-    '/lib',
-    '--symlink',
-    'usr/lib64',
-    '/lib64',
-    '--dev',
-    '/dev',
-    '--proc',
-    '/proc',
-    '--tmpfs',
-    '/tmp',
-    '--tmpfs',
-    '/run',
-  ];
-  if (existsSync('/run/systemd/resolve'))
-    args.push('--ro-bind', '/run/systemd/resolve', '/run/systemd/resolve');
-  args.push(
-    '--dir',
-    home,
-    '--bind',
-    state,
-    state,
-    '--ro-bind',
-    binary,
-    binary,
-    base ? '--bind' : '--ro-bind',
-    root,
-    root,
-  );
+  const state = space.account?.state ?? join(home, '.gemini', 'antigravity-cli');
+  const profilesDir = join(home, '.local/share/omp-agy/profiles');
+  if (
+    state === root ||
+    state.startsWith(root + sep) ||
+    root.startsWith(state + sep) ||
+    root === profilesDir ||
+    profilesDir.startsWith(root + sep) ||
+    root.startsWith(profilesDir + sep)
+  )
+    throw new Error('Каталог профілів не може бути робочим проєктом AGY.');
+  const args = profileMounts(state, binary, home);
+  args.push(base ? '--bind' : '--ro-bind', root, root);
   if (common && !common.startsWith(root + sep)) args.push('--ro-bind', common, common);
+  if (space.direct) {
+    const dotGit = join(root, '.git');
+    args.push('--ro-bind', dotGit, dotGit);
+  }
   if (space.review) args.push('--ro-bind', space.review, '/run/omp-review');
   return [...args, '--chdir', cwd, '--', binary];
 }
@@ -220,7 +194,9 @@ async function native(space, role, model, task, signal) {
   const prompt = [
     instruction,
     role === 'worker'
-      ? 'Only change this worktree.'
+      ? space.direct
+        ? 'Edit the current working copy directly. Preserve existing changes. Do not stage files.'
+        : 'Only change this separate worktree.'
       : 'Read only. Use native file tools. Do not run Bash, edit files or take external actions.',
     space.review
       ? 'For Git review use your file reader instead of running commands. /run/omp-review/ contains status.txt (git status --short), changes.diff (git diff HEAD), staged.diff (git diff --cached), unstaged.diff (git diff). Read only the snapshot relevant to the task.'
@@ -231,6 +207,7 @@ async function native(space, role, model, task, signal) {
   ].join('\n');
   const args = [
     ...sandboxArgs(space, binary),
+    '--disable-slash-commands',
     ...(space.review ? ['--add-dir', '/run/omp-review'] : []),
     '--mode',
     role === 'worker' ? 'accept-edits' : 'plan',
@@ -247,14 +224,7 @@ async function native(space, role, model, task, signal) {
   const child = spawn('/usr/bin/bwrap', args, {
     cwd: space.cwd,
     stdio: ['ignore', 'pipe', 'pipe'],
-    env: {
-      HOME: home,
-      USER: process.env.USER || '',
-      PATH: '/usr/bin:/bin',
-      LANG: 'C.UTF-8',
-      GIT_OPTIONAL_LOCKS: '0',
-      AGY_CLI_DISABLE_AUTO_UPDATE: '1',
-    },
+    env: cliEnv(home),
   });
   let out = '',
     err = '',
@@ -320,9 +290,17 @@ export async function delegate(cwd, role, task, signal, progress, options = {}) 
   signal?.throwIfAborted();
   const configured = await readRoles(cwd, options.parse);
   const model = modelId(configured[role] ?? defaultModel);
-  const space = await workspace(cwd, role === 'worker');
-  const location = space.base ? '\nWorktree: ' + space.root + '\nBase: ' + space.base : '';
+  const lease = await (options.select ?? selectAccount)(model, options.account, signal);
+  let space,
+    location = '';
   try {
+    signal?.throwIfAborted();
+    space = await workspace(cwd, role === 'worker', role === 'worker' && options.direct);
+    space.account = lease.account;
+    location = ' · @' + lease.account.name;
+    if (space.base)
+      location +=
+        (space.direct ? '\nПоточна копія: ' : '\nWorktree: ') + space.root + '\nBase: ' + space.base;
     progress?.(model + location);
     if (role === 'review' && space.common) await prepareReview(space);
     const result = await (options.run || native)(space, role, model, task.trim(), signal);
@@ -336,16 +314,34 @@ export async function delegate(cwd, role, task, signal, progress, options = {}) 
         model,
         seconds: result.seconds,
         turns: result.turns,
-        worktree: space.base ? space.root : undefined,
+        account: space.account.name,
+        worktree: space.base && !space.direct ? space.root : undefined,
+        direct: space.direct,
         base: space.base,
       },
     };
   } catch (e) {
-    const report = await worktreeReport(space).catch(() => '');
+    const report = space ? await worktreeReport(space).catch(() => '') : '';
     throw new Error(e.message + location + report);
   } finally {
-    if (space.review) await rm(space.review, { recursive: true, force: true });
+    await lease.release();
+    if (space?.review) await rm(space.review, { recursive: true, force: true });
   }
+}
+
+export function parseAssignment(role, raw) {
+  let task = raw.trim(),
+    account,
+    direct = false;
+  while (/^(@|--here(?:\s|$))/.test(task)) {
+    const token = task.split(/\s+/, 1)[0];
+    if (token === '--here' && !direct && role === 'worker') direct = true;
+    else if (/^@[a-z][a-z0-9_-]{0,31}$/.test(token) && !account) account = token.slice(1);
+    else throw new Error('Перевірте @профіль. --here доступний лише для /agy worker.');
+    task = task.slice(token.length).trimStart();
+  }
+  if (!task) throw new Error('Вкажіть завдання для AGY.');
+  return { task, account, direct };
 }
 
 export default function register(pi) {
@@ -374,17 +370,32 @@ export default function register(pi) {
     });
   }
   pi.registerCommand('agy', {
-    description: 'AGY · advisor | review | worker <завдання> · status · cancel',
+    description:
+      'AGY · advisor | review | worker [@профіль] [--here] <завдання> · status · accounts · login · cancel',
     async handler(args, ctx) {
       const show = (content) =>
         pi.sendMessage({ customType: 'agy', content, display: true }, { triggerTurn: false });
-      const [, role, task] = /^([a-z]+)?(?:\s+([\s\S]*))?$/.exec(args.trim()) || [];
+      const [, role, raw] = /^([a-z]+)?(?:\s+([\s\S]*))?$/.exec(args.trim()) || [];
       if (role === 'cancel') {
         const n = running.size;
         for (const c of running) c.abort();
         return show('AGY · скасовано ручних запусків: ' + n);
       }
-      if (!Object.hasOwn(roles, role) || !task) {
+      if (role === 'login' || role === 'accounts') {
+        const list = await profiles();
+        if (role === 'login') {
+          if (raw && !list.some((p) => !p.primary && p.name === raw))
+            return show('Виберіть додатковий профіль з /agy accounts.');
+          return show(
+            'У терміналі SILENT виконайте ~/.local/bin/agy-accounts login' +
+              (raw ? ' ' + raw : '') +
+              '. Вводьте код Google лише там.',
+          );
+        }
+        const rows = await Promise.all(list.map((a) => inspectAccount(a)));
+        return show(rows.map(summary).join('\n'));
+      }
+      if (!Object.hasOwn(roles, role) || !raw) {
         const selected = await readRoles(ctx.cwd);
         return show(
           'AGY · Mana Tape → Ролі\n' +
@@ -398,14 +409,27 @@ export default function register(pi) {
                 }
               })
               .join('\n') +
-            '\n/agy advisor|review|worker <завдання> · /agy cancel',
+            '\n/agy accounts · /agy login · /agy cancel' +
+            '\n/agy advisor|review|worker [@профіль] <завдання>' +
+            '\n/agy worker [@профіль] --here <завдання> · запис у поточну копію',
         );
+      }
+      let selection;
+      try {
+        selection = parseAssignment(role, raw);
+      } catch (err) {
+        return show(err.message);
       }
       const c = new AbortController();
       running.add(c);
       try {
-        const result = await delegate(ctx.cwd, role, task, c.signal, (text) =>
-          ctx.ui.notify('AGY ' + role + ' · ' + text, 'info'),
+        const result = await delegate(
+          ctx.cwd,
+          role,
+          selection.task,
+          c.signal,
+          (text) => ctx.ui.notify('AGY ' + role + ' · ' + text, 'info'),
+          selection,
         );
         show(result.content[0].text);
       } catch (e) {
