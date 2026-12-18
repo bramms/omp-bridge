@@ -1,7 +1,74 @@
 /** Private persistent Bun fetch transport. Python owns admission and SSE guards. */
 import http from 'node:http';
+import net from 'node:net';
 import { once } from 'node:events';
 import { timingSafeEqual } from 'node:crypto';
+
+const TUNNEL_TARGET = 'opencode.ai:443';
+const HEAD_LIMIT = 16 * 1024;
+
+function readHead(socket) {
+  return new Promise((resolve, reject) => {
+    let data = Buffer.alloc(0);
+    const done = (error, value) => {
+      socket.off('data', onData); socket.off('end', onEnd); socket.off('close', onEnd); socket.off('error', onEnd);
+      socket.pause();
+      error ? reject(error) : resolve(value);
+    };
+    const onData = chunk => {
+      data = Buffer.concat([data, chunk]);
+      const end = data.indexOf('\r\n\r\n');
+      if (end >= 0) done(null, { head: data.subarray(0, end + 4), rest: data.subarray(end + 4) });
+      else if (data.length > HEAD_LIMIT) done(new Error('head too large'));
+    };
+    const onEnd = () => done(new Error('closed before head'));
+    socket.on('data', onData); socket.on('end', onEnd); socket.on('close', onEnd); socket.on('error', onEnd);
+  });
+}
+
+// Bun's fetch returns a proxy's own CONNECT refusal (tinyproxy's "500 Unable to
+// connect") as if it were Zen's HTTP answer. One loopback relay per request
+// sees the proxy's CONNECT reply itself; TLS stays Bun's own, end to end.
+export async function watchTunnel(proxyUrl) {
+  const proxy = new URL(proxyUrl);
+  const host = proxy.hostname.replace(/^\[(.*)\]$/, '$1');
+  const port = Number(proxy.port || 80);
+  const watch = { failure: null, sockets: new Set() };
+  const fail = reason => { watch.failure ??= reason; for (const socket of watch.sockets) socket.destroy(); };
+  const server = net.createServer(async client => {
+    server.close();  // Exactly one tunnel per request.
+    watch.sockets.add(client); client.on('error', () => {});
+    try {
+      const { head, rest } = await readHead(client);
+      if (!head.toString('latin1').startsWith(`CONNECT ${TUNNEL_TARGET} HTTP/1.`)) { client.destroy(); return; }
+      const upstream = net.connect({ host, port });
+      watch.sockets.add(upstream); upstream.on('error', () => {});
+      try { await once(upstream, 'connect'); } catch { fail('unreachable'); return; }
+      upstream.write(head);
+      let reply;
+      try { reply = await readHead(upstream); } catch { fail('no-connect-reply'); return; }
+      const status = /^HTTP\/1\.[01] (\d{3})[ \r]/.exec(reply.head.toString('latin1'))?.[1];
+      if (!status || !status.startsWith('2')) { fail(status ? `connect-${status}` : 'invalid-connect-reply'); return; }
+      client.write(reply.head); if (reply.rest.length) client.write(reply.rest);
+      if (rest.length) upstream.write(rest);
+      client.pipe(upstream); upstream.pipe(client);
+      client.on('close', () => upstream.destroy()); upstream.on('close', () => client.destroy());
+    } catch { client.destroy(); }
+  });
+  server.on('error', () => {});
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  watch.url = `http://127.0.0.1:${server.address().port}`;
+  watch.close = () => { server.close(); for (const socket of watch.sockets) socket.destroy(); };
+  return watch;
+}
+
+function proxyFailure(res, reason) {
+  // Only this transport sets the header; upstream headers are filtered below.
+  res.writeHead(502, { 'content-type': 'application/json', 'x-omp-zen-proxy-failure': reason });
+  res.end(JSON.stringify({ error: { code: 'ZenProxyConnectFailed',
+    message: `The WARP proxy refused the tunnel (${reason}); the request never reached Zen.` } }));
+}
 
 export function createTransportServer(secret, upstreamFetch = fetch) {
 if (typeof secret !== 'string' || secret.length < 32) throw new Error('Invalid local token');
@@ -18,6 +85,7 @@ const server = http.createServer(async (req, res) => {
   const controller = new AbortController();
   active.add(controller);
   let timer = setTimeout(() => controller.abort(), 30_000);
+  let tunnel = null;
   const abort = () => controller.abort();
   req.on('aborted', abort);
   res.on('close', () => { if (!res.writableFinished) abort(); });
@@ -36,14 +104,25 @@ const server = http.createServer(async (req, res) => {
       const proxy = new URL(value.proxy);
       if (proxy.protocol !== 'http:' || proxy.username || proxy.password
           || proxy.pathname !== '/' || proxy.search || proxy.hash) throw new Error('Invalid proxy');
+      tunnel = await watchTunnel(value.proxy);
     }
     // The private transport token never becomes an upstream header. Redirects
     // and POST replays are not allowed; no inherited proxy environment is used.
-    const upstream = await upstreamFetch(`https://opencode.ai${value.path}`, {
-      method: 'POST', headers, body: value.body, redirect: 'error',
-      proxy: value.proxy || undefined, signal: controller.signal, keepalive: false,
-    });
+    let upstream;
+    try {
+      upstream = await upstreamFetch(`https://opencode.ai${value.path}`, {
+        method: 'POST', headers, body: value.body, redirect: 'error',
+        proxy: tunnel?.url, signal: controller.signal, keepalive: false,
+      });
+    } catch (error) {
+      if (tunnel?.failure) { proxyFailure(res, tunnel.failure); return; }
+      throw error;
+    }
     clearTimeout(timer);
+    if (tunnel?.failure) {
+      await upstream.body?.cancel().catch(() => {});
+      proxyFailure(res, tunnel.failure); return;
+    }
     const output = {};
     for (const name of ['content-type', 'retry-after', 'cache-control']) {
       if (upstream.headers.has(name)) output[name] = upstream.headers.get(name);
@@ -63,7 +142,7 @@ const server = http.createServer(async (req, res) => {
       res.end(JSON.stringify({ error: { code: 'BunTransportError', message: 'Zen transport failed; no automatic replay.' } }));
     } else res.destroy();
   } finally {
-    clearTimeout(timer); active.delete(controller); controller.abort();
+    clearTimeout(timer); active.delete(controller); controller.abort(); tunnel?.close();
   }
 });
 return server;
