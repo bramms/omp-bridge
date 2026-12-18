@@ -43,6 +43,21 @@ async function fixture(t) {
   return { root, agent, project };
 }
 
+test('the sandbox never takes the profiles folder or a profile state as the project', () => {
+  const home = '/home/u';
+  const profiles = home + '/.local/share/omp-agy/profiles';
+  const primary = home + '/.gemini/antigravity-cli';
+  const cases = [
+    { root: profiles, account: { state: primary } },
+    { root: profiles + '/a/work', account: { state: primary } },
+    { root: home + '/.local/share', account: { state: primary } },
+    { root: profiles + '/a', account: { state: profiles + '/a' } },
+    { root: primary, account: undefined },
+  ];
+  for (const space of cases)
+    assert.throws(() => sandboxArgs({ ...space, cwd: space.root }, '/usr/bin/sh', home), /Каталог профілів/, space.root);
+});
+
 test('native selectors and effort must map explicitly', () => {
   assert.equal(modelId('antigravity-cli/gemini-4-hydrogen'), 'gemini-4-hydrogen-medium');
   assert.equal(modelId('antigravity-cli/gemini-helium'), 'gemini-helium-medium');

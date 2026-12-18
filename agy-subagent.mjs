@@ -121,12 +121,14 @@ async function workspace(cwd, write, direct = false) {
 export function sandboxArgs(space, binary, home = homedir()) {
   const { root, cwd, common, base } = space;
   const state = space.account?.state ?? join(home, '.gemini', 'antigravity-cli');
+  const profilesDir = join(home, '.local/share/omp-agy/profiles');
   if (
     state === root ||
     state.startsWith(root + sep) ||
     root.startsWith(state + sep) ||
-    join(home, '.local/share/omp-agy/profiles').startsWith(root + sep) ||
-    root.startsWith(join(home, '.local/share/omp-agy/profiles') + sep)
+    root === profilesDir ||
+    profilesDir.startsWith(root + sep) ||
+    root.startsWith(profilesDir + sep)
   )
     throw new Error('Каталог профілів не може бути робочим проєктом AGY.');
   const args = profileMounts(state, binary, home);
