@@ -37,7 +37,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
 from omp_probe import probe_omp
-from zen_transport import BunTransport
+from zen_transport import BunTransport, ZenProxyError
 
 VERSION = "1.10.0"
 OPENCODE_VERSION = "2.3.0"
@@ -213,11 +213,32 @@ def configured_proxies(values=None):
     return proxies
 
 
+class TunnelConnection(http.client.HTTPSConnection):
+    """HTTPS through one CONNECT proxy; a failure before the tunnel opens is the proxy's own."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        create = self._create_connection
+
+        def to_proxy(*a, **k):
+            try:
+                return create(*a, **k)
+            except OSError as exc:
+                raise ZenProxyError(f"proxy unreachable ({type(exc).__name__})") from exc
+        self._create_connection = to_proxy
+
+    def _tunnel(self):
+        try:
+            super()._tunnel()
+        except OSError as exc:
+            raise ZenProxyError(f"proxy refused the tunnel ({exc})") from exc
+
+
 def upstream_connection(proxy: tuple[str, int] | None = None):
-    conn = http.client.HTTPSConnection(*(proxy or ("opencode.ai", 443)),
-                                       timeout=120, context=ssl.create_default_context())
-    if proxy:
-        conn.set_tunnel("opencode.ai", 443)
+    if not proxy:
+        return http.client.HTTPSConnection("opencode.ai", 443, timeout=120, context=ssl.create_default_context())
+    conn = TunnelConnection(*proxy, timeout=120, context=ssl.create_default_context())
+    conn.set_tunnel("opencode.ai", 443)
     return conn
 
 
@@ -1435,6 +1456,7 @@ class Handler(BaseHTTPRequestHandler):
             wire_body = encode(body)
             attempted = set()
             last_quota_error = None
+            last_proxy_error = None
             overload_retried = False
             # Abort upstream when the local client disconnects, including a long thinking pause.
             def watch_disconnect():
@@ -1461,8 +1483,11 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     proxy = self.server.select_proxy(lane, headers["x-opencode-session"], attempted)
                 except BridgeError as exc:
-                    if last_quota_error is not None and exc.code in {"ZenRoutesExhausted", "ZenProxyCooldown"}:
-                        raise last_quota_error from exc
+                    if exc.code in {"ZenRoutesExhausted", "ZenProxyCooldown"}:
+                        if last_quota_error is not None:
+                            raise last_quota_error from exc
+                        if last_proxy_error is not None:
+                            raise last_proxy_error from exc
                     raise
                 if lane == "zen":
                     self.zen_proxy_index = proxy
@@ -1473,8 +1498,25 @@ class Handler(BaseHTTPRequestHandler):
                 attempted.add(proxy)
                 upstream_io = True
                 conn = self.server.connect_upstream(lane, proxy)
-                conn.request("POST", upstream_path, body=wire_body, headers=headers)
-                response = conn.getresponse()
+                try:
+                    conn.request("POST", upstream_path, body=wire_body, headers=headers)
+                    response = conn.getresponse()
+                except ZenProxyError as exc:
+                    if lane != "zen" or proxy is None:
+                        raise
+                    # The proxy refused the tunnel (e.g. tinyproxy "500 Unable to connect"):
+                    # nothing reached Zen, so pause this exit and try the next one.
+                    route = self.server.route_key(proxy)
+                    self.server.stats.outcome(route, model_id, source, None, "transport_error",
+                                              counter="transport_errors")
+                    self.server.cool_proxy(proxy, 30, revision)
+                    print(f"Zen route {route} failed before Zen ({exc}); trying the next route.", flush=True)
+                    last_proxy_error = BridgeError(f"Transport/stream failure (WARP proxy: {exc}). "
+                                                   "No other Zen route was available.", 502, "BridgeTransportError")
+                    conn.close()
+                    conn = response = None
+                    upstream_io = False
+                    continue
                 received_at = time.time()
                 zen_429 = lane == "zen" and response.status == 429
                 retry = response.getheader("Retry-After") if response.status == 429 else None

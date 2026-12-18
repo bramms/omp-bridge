@@ -10,7 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from zen_transport import BunConnection, BunTransport
+from zen_transport import BunConnection, BunTransport, ZenProxyError
 
 
 class BunTransportTests(unittest.TestCase):
@@ -20,6 +20,7 @@ class BunTransportTests(unittest.TestCase):
         with patch('zen_transport.http.client.HTTPConnection') as connection:
             conn = BunConnection(transport, ('127.0.0.1', 18090))
             headers = {'Authorization': 'Bearer public', 'User-Agent': 'opencode/latest/2.2.6/cli'}
+            connection.return_value.getresponse.return_value.getheader.return_value = None
             conn.request('POST', '/inference/openai/v1/chat/completions', b'{"stream":true}', headers)
             args = connection.return_value.request.call_args.args
             self.assertEqual(args[:2], ('POST', '/request'))
@@ -33,6 +34,16 @@ class BunTransportTests(unittest.TestCase):
             with self.assertRaises(ValueError): conn.request('GET', '/', b'', {})
             process.poll.return_value = 1
             with self.assertRaises(OSError): conn.request('POST', '/', b'{}', headers)
+
+    def test_proxy_failure_header_raises_only_for_a_proxied_route(self):
+        transport = SimpleNamespace(port=12345, token='RPC_TOKEN', process=Mock())
+        with patch('zen_transport.http.client.HTTPConnection') as connection:
+            response = connection.return_value.getresponse.return_value
+            response.getheader.side_effect = lambda name, default=None: 'connect-500' if name == 'X-OMP-Zen-Proxy-Failure' else default
+            with self.assertRaisesRegex(ZenProxyError, 'connect-500'):
+                BunConnection(transport, ('127.0.0.1', 18090)).getresponse()
+            response.close.assert_called_once()
+            self.assertIs(BunConnection(transport, None).getresponse(), response)
 
     def test_serializes_ipv6_proxy_authority(self):
         transport = SimpleNamespace(port=12345, token='RPC_TOKEN', process=Mock())

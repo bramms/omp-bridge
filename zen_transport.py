@@ -10,6 +10,11 @@ import signal
 import subprocess
 
 BUN_VERSION = '1.3.14'
+PROXY_FAILURE_HEADER = 'X-OMP-Zen-Proxy-Failure'
+
+
+class ZenProxyError(OSError):
+    """The route's own proxy failed before any request byte reached Zen."""
 
 
 class BunConnection:
@@ -38,7 +43,13 @@ class BunConnection:
                            {'Authorization': 'Bearer ' + self.transport.token, 'Content-Type': 'application/json'})
 
     def getresponse(self):
-        return self.inner.getresponse()
+        response = self.inner.getresponse()
+        # zen_transport.mjs sets this header itself; it never relays it from upstream.
+        reason = response.getheader(PROXY_FAILURE_HEADER) if self.proxy else None
+        if reason:
+            response.close()
+            raise ZenProxyError(f'proxy {reason}')
+        return response
 
     def close(self):
         self.inner.close()
