@@ -6,8 +6,8 @@ import { createTransportServer } from '../zen_transport.mjs';
 
 const token = 'local-test-token-'.repeat(3);
 const body = { path: '/inference/openai/v1/chat/completions', headers: { Authorization: 'Bearer public', 'User-Agent': 'opencode/latest/2.2.6/cli' }, body: '{"model":"demo-free","stream":true}', proxy: null };
-async function fixture(fn, fetchImpl) {
-  const server = createTransportServer(token, fetchImpl);
+async function fixture(fn, fetchImpl, options) {
+  const server = createTransportServer(token, fetchImpl, options);
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const base = `http://127.0.0.1:${server.address().port}`;
   const request = (value = body, headers = {}) => fetch(base + '/request', { method: 'POST',
@@ -101,26 +101,30 @@ function readUntil(socket, marker) {
   });
 }
 
-// A loopback HTTP proxy: `reply` answers CONNECT; after a 200 it answers "ping" with "pong".
+// A loopback HTTP proxy: `reply` answers CONNECT (null: accept and never answer);
+// after a 200 it answers "ping" with "pong".
 async function fakeProxy(reply) {
-  const connects = [];
+  const connects = []; const sockets = new Set();
   const server = net.createServer(async socket => {
-    socket.on('error', () => {});
+    sockets.add(socket); socket.on('error', () => {});
     const head = await readUntil(socket, '\r\n\r\n').catch(() => null);
     if (head === null) return;
     connects.push(head.split('\r\n', 1)[0]);
+    if (reply === null) return;
     socket.write(reply);
     if (!reply.startsWith('HTTP/1.1 200')) { socket.end(); return; }
     if ((await readUntil(socket, 'ping').catch(() => null)) !== null) socket.write('pong');
   });
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
-  return { url: `http://127.0.0.1:${server.address().port}`, connects, close: () => { server.close(); } };
+  return { url: `http://127.0.0.1:${server.address().port}`, connects,
+    close: () => { server.close(); for (const socket of sockets) socket.destroy(); } };
 }
 
 // Bun's fetch semantics, observed with Bun 1.3.14: a refused CONNECT becomes the "response".
 async function bunLikeFetch(url, options, originStatus) {
   const proxy = new URL(options.proxy);
   const socket = net.connect(Number(proxy.port), proxy.hostname);
+  options.signal?.addEventListener('abort', () => socket.destroy(), { once: true });
   try {
     await once(socket, 'connect');
     socket.write('CONNECT opencode.ai:443 HTTP/1.1\r\nHost: opencode.ai:443\r\nProxy-Connection: Keep-Alive\r\n\r\n');
@@ -180,5 +184,53 @@ test('real Bun fetch: tinyproxy "500 Unable to connect" becomes a proxy failure'
       await response.text();
       assert.equal(proxy.connects.length, 1);
     });
+  } finally { proxy.close(); }
+});
+
+test('a proxy that accepts but never answers CONNECT is a proxy hang, reported before the request timer', async () => {
+  const proxy = await fakeProxy(null);
+  try {
+    await fixture(async request => {
+      const started = Date.now();
+      const response = await request({ ...body, proxy: proxy.url });
+      assert.equal(response.status, 502);
+      assert.equal(response.headers.get('x-omp-zen-proxy-failure'), 'hang');
+      await response.text();
+      assert.ok(Date.now() - started < 5000);
+      assert.deepEqual(proxy.connects, ['CONNECT opencode.ai:443 HTTP/1.1']);
+    }, (url, options) => bunLikeFetch(url, options, 200), { connectDeadlineMs: 300 });
+  } finally { proxy.close(); }
+});
+
+test('a fetch that fails before any tunnel opened is a proxy failure', async () => {
+  await fixture(async request => {
+    const response = await request({ ...body, proxy: 'http://127.0.0.1:18090' });
+    assert.equal(response.status, 502);
+    assert.equal(response.headers.get('x-omp-zen-proxy-failure'), 'no-tunnel');
+    await response.text();
+  }, async () => { throw new TypeError('fetch failed'); });
+});
+
+test('a failure after the tunnel opened is not a proxy failure: Zen may have the request', async () => {
+  const proxy = await fakeProxy('HTTP/1.1 200 Connection established\r\n\r\n');
+  try {
+    await fixture(async request => {
+      const response = await request({ ...body, proxy: proxy.url });
+      assert.equal(response.status, 502);
+      assert.equal(response.headers.get('x-omp-zen-proxy-failure'), null);
+      assert.match(await response.text(), /BunTransportError/);
+    }, async (url, options) => { await bunLikeFetch(url, options, 200); throw new TypeError('stalled after tunnel'); });
+  } finally { proxy.close(); }
+});
+
+test('real Bun fetch: a hung proxy becomes a proxy failure after the CONNECT deadline', { skip: !globalThis.Bun && 'needs Bun' }, async () => {
+  const proxy = await fakeProxy(null);
+  try {
+    await fixture(async request => {
+      const response = await request({ ...body, proxy: proxy.url });
+      assert.equal(response.status, 502);
+      assert.equal(response.headers.get('x-omp-zen-proxy-failure'), 'hang');
+      await response.text();
+    }, undefined, { connectDeadlineMs: 300 });
   } finally { proxy.close(); }
 });

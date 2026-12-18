@@ -6,6 +6,9 @@ import { timingSafeEqual } from 'node:crypto';
 
 const TUNNEL_TARGET = 'opencode.ai:443';
 const HEAD_LIMIT = 16 * 1024;
+// Healthy WARP tinyproxies answered CONNECT in 25-49 ms (50 samples, 2026-12-18);
+// a proxy silent this long is hung, well before the 30 s whole-request timer.
+export const CONNECT_DEADLINE_MS = 10_000;
 
 function readHead(socket) {
   return new Promise((resolve, reject) => {
@@ -29,26 +32,34 @@ function readHead(socket) {
 // Bun's fetch returns a proxy's own CONNECT refusal (tinyproxy's "500 Unable to
 // connect") as if it were Zen's HTTP answer. One loopback relay per request
 // sees the proxy's CONNECT reply itself; TLS stays Bun's own, end to end.
-export async function watchTunnel(proxyUrl) {
+export async function watchTunnel(proxyUrl, deadlineMs = CONNECT_DEADLINE_MS) {
   const proxy = new URL(proxyUrl);
   const host = proxy.hostname.replace(/^\[(.*)\]$/, '$1');
   const port = Number(proxy.port || 80);
-  const watch = { failure: null, sockets: new Set() };
-  const fail = reason => { watch.failure ??= reason; for (const socket of watch.sockets) socket.destroy(); };
+  const watch = { failure: null, established: false, sockets: new Set() };
+  let deadline = null;
+  const fail = reason => {
+    clearTimeout(deadline); watch.failure ??= reason;
+    for (const socket of watch.sockets) socket.destroy();
+  };
   const server = net.createServer(async client => {
     server.close();  // Exactly one tunnel per request.
     watch.sockets.add(client); client.on('error', () => {});
     try {
       const { head, rest } = await readHead(client);
       if (!head.toString('latin1').startsWith(`CONNECT ${TUNNEL_TARGET} HTTP/1.`)) { client.destroy(); return; }
+      deadline = setTimeout(() => fail('hang'), deadlineMs);
       const upstream = net.connect({ host, port });
       watch.sockets.add(upstream); upstream.on('error', () => {});
       try { await once(upstream, 'connect'); } catch { fail('unreachable'); return; }
       upstream.write(head);
       let reply;
       try { reply = await readHead(upstream); } catch { fail('no-connect-reply'); return; }
+      clearTimeout(deadline);
+      if (watch.failure) return;
       const status = /^HTTP\/1\.[01] (\d{3})[ \r]/.exec(reply.head.toString('latin1'))?.[1];
       if (!status || !status.startsWith('2')) { fail(status ? `connect-${status}` : 'invalid-connect-reply'); return; }
+      watch.established = true;
       client.write(reply.head); if (reply.rest.length) client.write(reply.rest);
       if (rest.length) upstream.write(rest);
       client.pipe(upstream); upstream.pipe(client);
@@ -59,18 +70,19 @@ export async function watchTunnel(proxyUrl) {
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   watch.url = `http://127.0.0.1:${server.address().port}`;
-  watch.close = () => { server.close(); for (const socket of watch.sockets) socket.destroy(); };
+  watch.close = () => { clearTimeout(deadline); server.close(); for (const socket of watch.sockets) socket.destroy(); };
   return watch;
 }
 
 function proxyFailure(res, reason) {
+  if (res.headersSent || res.destroyed) return;
   // Only this transport sets the header; upstream headers are filtered below.
   res.writeHead(502, { 'content-type': 'application/json', 'x-omp-zen-proxy-failure': reason });
   res.end(JSON.stringify({ error: { code: 'ZenProxyConnectFailed',
     message: `The WARP proxy refused the tunnel (${reason}); the request never reached Zen.` } }));
 }
 
-export function createTransportServer(secret, upstreamFetch = fetch) {
+export function createTransportServer(secret, upstreamFetch = fetch, { connectDeadlineMs = CONNECT_DEADLINE_MS } = {}) {
 if (typeof secret !== 'string' || secret.length < 32) throw new Error('Invalid local token');
 const token = Buffer.from(`Bearer ${secret}`);
 const active = new Set();
@@ -104,7 +116,7 @@ const server = http.createServer(async (req, res) => {
       const proxy = new URL(value.proxy);
       if (proxy.protocol !== 'http:' || proxy.username || proxy.password
           || proxy.pathname !== '/' || proxy.search || proxy.hash) throw new Error('Invalid proxy');
-      tunnel = await watchTunnel(value.proxy);
+      tunnel = await watchTunnel(value.proxy, connectDeadlineMs);
     }
     // The private transport token never becomes an upstream header. Redirects
     // and POST replays are not allowed; no inherited proxy environment is used.
@@ -115,7 +127,11 @@ const server = http.createServer(async (req, res) => {
         proxy: tunnel?.url, signal: controller.signal, keepalive: false,
       });
     } catch (error) {
-      if (tunnel?.failure) { proxyFailure(res, tunnel.failure); return; }
+      // Bun reaches Zen only through the relay: without a 2xx CONNECT reply
+      // nothing was sent upstream, so the route may safely be failed over.
+      if (tunnel && (tunnel.failure || !tunnel.established)) {
+        proxyFailure(res, tunnel.failure ?? 'no-tunnel'); return;
+      }
       throw error;
     }
     clearTimeout(timer);
