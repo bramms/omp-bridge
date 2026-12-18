@@ -2,7 +2,7 @@ name: omp-gemini-neon
 
 services:
   gateway:
-    image: ghcr.io/shawtim/gemini-app2api:1.7.1
+    image: ghcr.io/shawtim/gemini-app2api:1.13.1
     init: true
     restart: unless-stopped
     ports:

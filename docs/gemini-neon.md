@@ -1,14 +1,30 @@
-# Gemini 4 Neon в Oh My Pi
+# Gemini App (4 Neon, 4 Hydrogen, Flash-Lite) в Oh My Pi
 
-`gemini-app/gemini-neon` у списку моделей OMP надсилає запити до локального
-`gemini-app2api`. Шлюз використовує квоту Gemini App. Для проби виберіть один
-власний акаунт, на якому Gemini 4 Neon уже відповідає в Gemini Web. Доступ Jio до
-Gemini App перевіряйте окремо від доступу в Antigravity.
+Провайдер `gemini-app` у списку моделей OMP надсилає запити до локального
+`gemini-app2api`. Шлюз використовує квоту застосунку Gemini (Gemini App) акаунта
+Google AI Pro. Ця квота окрема від Antigravity: 5-годинне й тижневе вікна шлюз
+показує в адмінпанелі. Для проби виберіть один власний акаунт, на якому Gemini
+4 Neon уже відповідає в Gemini Web.
+
+| Модель OMP | Режим Gemini App | Контекст / вихід | Перевірка 2026-12-07 (AI Pro, шлюз 1.13.1) |
+| --- | --- | --- | --- |
+| `gemini-app/gemini-neon` | Pro | 512 000 / 16 384 | відповідає |
+| `gemini-app/gemini-hydrogen` | Fast | 512 000 / 16 384 | відповідає |
+| `gemini-app/gemini-flash-lite` | Flash-Lite | 128 000 / 8 192 | відповідає |
+| `gemini-carbon` | Ultra | 512 000 / 16 384 | лише AI Ultra; на Pro шлюз відповідає `MODEL_DOWNGRADE_REJECTED`, тому в розширенні його немає |
+
+**Обмеження.** `temperature` і `max_tokens` шлюз приймає для сумісності, але не
+застосовує. Інструменти йдуть через його текстовий протокол (`toolProtocol: prompt`),
+а не через нативний function calling. Це неофіційний проєкт, який говорить
+внутрішнім протоколом споживчого застосунку Gemini: Google може обмежити такий
+акаунт, тому не підключайте основний акаунт.
 
 ## 1. Запустити шлюз на SILENT
 
 Запустіть із кореня репозиторію в Bash. Compose використовує `gemini-app2api`
-версії `1.7.1`, окремий том і два порти на loopback.
+версії `1.13.1`, окремий том і два порти на loopback. Оновлення з 1.7.1 зберігає
+том, акаунти й ключі: змініть тег образу і повторіть `up -d`, старий образ потім
+видаліть (`docker image rm ghcr.io/shawtim/gemini-app2api:1.7.1`).
 
 ```bash
 umask 077
@@ -36,7 +52,14 @@ ssh -o ExitOnForwardFailure=yes -N \
 створіть ключ клієнта для `gemini-neon`, якщо інтерфейс пропонує обмеження за
 моделлю. Список у **Accounts** показує профілі цього шлюзу.
 
-[Реліз gemini-app2api 1.7.1](https://github.com/ShawTim/gemini-app2api/releases/tag/v1.7.1) · [Налаштування шлюзу](https://github.com/ShawTim/gemini-app2api/blob/main/docs/OPERATIONS.md)
+Без тунелю й браузера на SILENT акаунт можна додати з термінала: шлюз покаже
+адресу входу Google, а адресу, на якій зупинився браузер, треба вставити назад.
+
+```bash
+docker exec -it omp-gemini-neon-gateway-1 node bin/gemini-gateway login
+```
+
+[Реліз gemini-app2api 1.13.1](https://github.com/ShawTim/gemini-app2api/releases/tag/v1.13.1) · [Налаштування шлюзу](https://github.com/ShawTim/gemini-app2api/blob/main/docs/OPERATIONS.md)
 
 ## 2. Перевірити Neon і завантажити модель в OMP
 
@@ -63,6 +86,9 @@ printf 'header = "Authorization: Bearer %s"\n' "$GEMINI_GATEWAY_KEY" |
 omp -e "$PWD/gemini-neon.mjs" --model gemini-app/gemini-neon
 ```
 
+Швидша модель для дрібних задач — `--model gemini-app/gemini-hydrogen`, найдешевша
+за квотою — `gemini-app/gemini-flash-lite`.
+
 Для одночасного доступу до Zen/Go додайте `-e "$PWD/extension.mjs"` до команди
 запуску. Перевірте `gemini-app/gemini-neon` у `/model`. Для тесту інструментів
 скористайтеся тимчасовим файлом і обмежте виклики наявним тестовим розширенням.
@@ -86,13 +112,16 @@ omp -e "$PWD/gemini-neon.mjs" --model gemini-app/gemini-neon
 ```
 
 Успішний тест показує один виклик `read` і фінальну відповідь `NEON_TOOL_OK`.
-Ліміт контексту `512000` у розширенні взятий із каталогу шлюзу. `maxTokens`
-слугує підказкою для OMP. Шлюз приймає `max_tokens` для сумісності.
+Ліміти контексту й виходу в розширенні взяті з `MODEL_SPECS` шлюзу 1.13.1.
+`maxTokens` слугує підказкою для OMP: шлюз приймає `max_tokens` лише для сумісності.
 
 [API шлюзу](https://github.com/ShawTim/gemini-app2api/blob/main/docs/API_SUPPORT.md)
 
 ## Виклик інструментів OMP із Gemini Web через MCP
 
+Це зворотний напрямок: не OMP кличе Gemini, а Gemini Web кличе інструменти OMP.
+Він робить вхід з інтернету до агента, тож тримайте його вимкненим, коли не
+користуєтесь (`tailscale funnel status`, `tailscale funnel --https=443 off`).
 Цей напрямок доступний через **Connected Apps → Add a custom app**. Google
 вказує вимоги до регіону, типу акаунта, мови й історії. Почніть з ізольованої
 тестової машини та endpoint, який повертає один нешкідливий інструмент читання.
