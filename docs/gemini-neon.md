@@ -1,17 +1,36 @@
-# Gemini App (4 Neon, 4 Hydrogen, Flash-Lite) в Oh My Pi
+# Gemini App (4 Neon, Helium, Flash-Lite) в Oh My Pi
 
 Провайдер `gemini-app` у списку моделей OMP надсилає запити до локального
 `gemini-app2api`. Шлюз використовує квоту застосунку Gemini (Gemini App) акаунта
-Google AI Pro. Ця квота окрема від Antigravity: 5-годинне й тижневе вікна шлюз
-показує в адмінпанелі. Для проби виберіть один власний акаунт, на якому Gemini
+Google AI Pro. Ця квота окрема від Antigravity (`agy`): 5-годинне й тижневе вікна
+шлюз показує в адмінпанелі. Для проби виберіть один власний акаунт, на якому Gemini
 4 Neon уже відповідає в Gemini Web.
 
-| Модель OMP | Режим Gemini App | Контекст / вихід | Перевірка 2026-12-07 (AI Pro, шлюз 1.13.1) |
+| Модель OMP | Режим Gemini App | Контекст / вихід | Перевірка 2026-12-20 (AI Pro, шлюз 1.18.0) |
 | --- | --- | --- | --- |
-| `gemini-app/gemini-neon` | Pro | 512 000 / 16 384 | відповідає |
-| `gemini-app/gemini-hydrogen` | Fast | 512 000 / 16 384 | відповідає |
-| `gemini-app/gemini-flash-lite` | Flash-Lite | 128 000 / 8 192 | відповідає |
-| `gemini-carbon` | Ultra | 512 000 / 16 384 | лише AI Ultra; на Pro шлюз відповідає `MODEL_DOWNGRADE_REJECTED`, тому в розширенні його немає |
+| `gemini-app/gemini-neon` | Pro | 256 000 / 16 384 | відповідає |
+| `gemini-app/gemini-helium` | Fast (Helium) | 256 000 / 16 384 | відповідає |
+| `gemini-app/gemini-helium-low` | Fast, мислення завжди рівня 1 | 128 000 / 16 384 | відповідає |
+| `gemini-app/gemini-flash-lite` | Flash-Lite (режим 6, може бути Auto) | 128 000 / 8 192 | відповідає |
+| `gemini-carbon` | Ultra | 256 000 | на Pro шлюз відповідає `MODEL_DOWNGRADE_REJECTED`, тому в розширенні його немає |
+
+Старий ідентифікатор `gemini-hydrogen` шлюз приймає як синонім `gemini-helium`.
+Контекст узято з `/v1/models` шлюзу: це рекомендований бюджет із запасом. Ближче до
+512 000 Google мовчки відкидає кінець запиту.
+
+**Effort.** Шлюз переводить `reasoning_effort` у рівень мислення Gemini:
+`low` дає рівень 1, а `medium`, `high` і `xhigh` дають рівень 2 (розширене
+синхронне мислення, типове). OMP надсилає `off` і `minimal` як `low`. Отже,
+на практиці є два режими: `--thinking low` і все від `medium` вгору.
+`gemini-helium-low` шлюз завжди тримає на рівні 1 і effort ігнорує.
+Справжній рівень шлюз повертає в заголовку `X-Thinking-Level`.
+
+**Історія Gemini.** Починаючи з 1.18.0, явні моделі (Neon, Helium, Carbon) не
+працюють у тимчасовому чаті: інакше Google підміняє модель на Auto. Тому кожен
+запит зберігається в історії Gemini (Gemini Apps Activity) акаунта, і для акаунта
+вона має бути увімкнена. Коли історію вимкнено, шлюз відповідає
+`MODEL_DOWNGRADE_REJECTED`. Підключайте лише окремі акаунти для цієї роботи.
+Автовидалення історії налаштовується в Google My Activity.
 
 **Обмеження.** `temperature` і `max_tokens` шлюз приймає для сумісності, але не
 застосовує. Інструменти йдуть через його текстовий протокол (`toolProtocol: prompt`),
@@ -22,9 +41,11 @@ Google AI Pro. Ця квота окрема від Antigravity: 5-годинне
 ## 1. Запустити шлюз на SILENT
 
 Запустіть із кореня репозиторію в Bash. Compose використовує `gemini-app2api`
-версії `1.13.1`, окремий том і два порти на loopback. Оновлення з 1.7.1 зберігає
-том, акаунти й ключі: змініть тег образу і повторіть `up -d`, старий образ потім
-видаліть (`docker image rm ghcr.io/shawtim/gemini-app2api:1.7.1`).
+версії `1.18.0`, окремий том і два порти на loopback. Оновлення зі старішої версії
+зберігає том, акаунти й ключі: змініть тег образу і повторіть `up -d`, старий образ
+потім видаліть (`docker image rm ghcr.io/shawtim/gemini-app2api:<стара версія>`).
+Локальні латки для 1.14.2 (поле 26, атрибуція Helium, синонім `gemini-helium`) з
+1.18.0 не потрібні: їх замінили виправлення upstream #54–#56.
 
 ```bash
 umask 077
@@ -59,7 +80,7 @@ ssh -o ExitOnForwardFailure=yes -N \
 docker exec -it omp-gemini-neon-gateway-1 node bin/gemini-gateway login
 ```
 
-[Реліз gemini-app2api 1.13.1](https://github.com/ShawTim/gemini-app2api/releases/tag/v1.13.1) · [Налаштування шлюзу](https://github.com/ShawTim/gemini-app2api/blob/main/docs/OPERATIONS.md)
+[Реліз gemini-app2api 1.18.0](https://github.com/ShawTim/gemini-app2api/releases/tag/v1.18.0) · [Налаштування шлюзу](https://github.com/ShawTim/gemini-app2api/blob/main/docs/OPERATIONS.md)
 
 ## 2. Перевірити Neon і завантажити модель в OMP
 
@@ -86,8 +107,8 @@ printf 'header = "Authorization: Bearer %s"\n' "$GEMINI_GATEWAY_KEY" |
 omp -e "$PWD/gemini-neon.mjs" --model gemini-app/gemini-neon
 ```
 
-Швидша модель для дрібних задач — `--model gemini-app/gemini-hydrogen`, найдешевша
-за квотою — `gemini-app/gemini-flash-lite`.
+Швидша й удвічі дешевша за квотою модель для дрібних задач — `--model gemini-app/gemini-helium`;
+ще дешевша — `gemini-app/gemini-helium-low`.
 
 Для одночасного доступу до Zen/Go додайте `-e "$PWD/extension.mjs"` до команди
 запуску. Перевірте `gemini-app/gemini-neon` у `/model`. Для тесту інструментів
@@ -112,7 +133,7 @@ omp -e "$PWD/gemini-neon.mjs" --model gemini-app/gemini-neon
 ```
 
 Успішний тест показує один виклик `read` і фінальну відповідь `NEON_TOOL_OK`.
-Ліміти контексту й виходу в розширенні взяті з `MODEL_SPECS` шлюзу 1.13.1.
+Ліміти контексту в розширенні взяті з `/v1/models` шлюзу 1.18.0.
 `maxTokens` слугує підказкою для OMP: шлюз приймає `max_tokens` лише для сумісності.
 
 [API шлюзу](https://github.com/ShawTim/gemini-app2api/blob/main/docs/API_SUPPORT.md)
