@@ -14,6 +14,9 @@ services:
       GATEWAY_ALLOW_REMOTE: "1"
       GATEWAY_PUBLIC_ORIGIN: http://127.0.0.1:18989
       GATEWAY_ADMIN_PASSWORD: ${GATEWAY_ADMIN_PASSWORD:?Set GATEWAY_ADMIN_PASSWORD in a private env file}
+      # Retry a verified empty turn, a transport reset or an exhausted quota on another account (up to 4 attempts
+      # within the request deadline). Long OMP agent loops fail without it.
+      GATEWAY_AUTOMATIC_RECOVERY: "1"
     volumes:
       - gateway-state:/data
     cap_drop: [ALL]

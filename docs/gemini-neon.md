@@ -47,6 +47,13 @@ Google AI Pro. Ця квота окрема від Antigravity (`agy`): 5-год
 Локальні латки для 1.14.2 (поле 26, атрибуція Helium, синонім `gemini-helium`) з
 1.18.0 не потрібні: їх замінили виправлення upstream #54–#56.
 
+Compose вмикає `GATEWAY_AUTOMATIC_RECOVERY`: порожню відповідь Google, обрив з'єднання
+або вичерпану квоту шлюз повторює на іншому акаунті пулу (до 4 спроб у межах таймауту).
+Без цього довгі цикли агента OMP обриваються на `GENERATION_FAILED`, коли Google раз
+повертає порожню відповідь. Таймаут запиту (типово 180 с) великим рев'ю замалий:
+підніміть його в адмінпанелі (**Settings**) або `PATCH /admin/api/settings` з
+`{"timeoutMs": 600000}`.
+
 ```bash
 umask 077
 gemini_state="$HOME/.config/omp-gemini-neon"
